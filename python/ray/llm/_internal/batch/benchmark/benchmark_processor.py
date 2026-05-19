@@ -9,9 +9,11 @@ python ray.llm._internal.batch.benchmark.benchmark_processor --mode vllm_engine 
 
 import argparse
 import sys
+import statistics
 from dataclasses import dataclass
 from enum import Enum
 from time import perf_counter, sleep
+from typing import List
 
 import ray
 from .dataset import ShareGPTDataset
@@ -126,6 +128,20 @@ class BenchmarkResult:
     concurrency: int
     samples: int
     elapsed_s: float
+    # vLLM engine profile metrics (aggregated from per-request metrics)
+    avg_ttft_ms: float = 0.0
+    p50_ttft_ms: float = 0.0
+    p99_ttft_ms: float = 0.0
+    avg_tpot_ms: float = 0.0
+    p50_tpot_ms: float = 0.0
+    p99_tpot_ms: float = 0.0
+    avg_e2e_latency_ms: float = 0.0
+    p50_e2e_latency_ms: float = 0.0
+    p99_e2e_latency_ms: float = 0.0
+    avg_input_tokens: float = 0.0
+    avg_output_tokens: float = 0.0
+    token_throughput: float = 0.0
+    vllm_engine_time_ratio: float = 0.0
 
     @property
     def throughput(self) -> float:
@@ -141,6 +157,105 @@ class BenchmarkResult:
         print(f"Time (s)    : {self.elapsed_s:.2f}")
         print(f"Throughput  : {self.throughput:.2f} req/s")
         print("=" * 60)
+
+        # Print vLLM engine profile section if metrics were collected
+        if self.avg_ttft_ms > 0 or self.avg_tpot_ms > 0:
+            print()
+            print("-" * 60)
+            print("vLLM ENGINE PROFILE")
+            print("-" * 60)
+            print(f"TTFT (ms):              avg={self.avg_ttft_ms:<8.2f}  p50={self.p50_ttft_ms:<8.2f}  p99={self.p99_ttft_ms:<8.2f}")
+            print(f"TPOT (ms):              avg={self.avg_tpot_ms:<8.2f}  p50={self.p50_tpot_ms:<8.2f}  p99={self.p99_tpot_ms:<8.2f}")
+            print(f"E2E Latency (ms):       avg={self.avg_e2e_latency_ms:<8.2f}  p50={self.p50_e2e_latency_ms:<8.2f}  p99={self.p99_e2e_latency_ms:<8.2f}")
+            print(f"Input tokens:           avg={self.avg_input_tokens:<8.1f}")
+            print(f"Output tokens:          avg={self.avg_output_tokens:<8.1f}")
+            print(f"Token throughput:       {self.token_throughput:<8.2f} tok/s")
+            print(f"Engine time ratio:      {self.vllm_engine_time_ratio:<8.3f}  ({self.vllm_engine_time_ratio * 100:.1f}% vLLM, {(1 - self.vllm_engine_time_ratio) * 100:.1f}% Ray Data)")
+            print("-" * 60)
+
+
+def _percentile(values: List[float], p: float) -> float:
+    """Compute the p-th percentile of a sorted list of values."""
+    if not values:
+        return 0.0
+    sorted_vals = sorted(values)
+    k = (p / 100.0) * (len(sorted_vals) - 1)
+    f = int(k)
+    c = k - f
+    if f + 1 < len(sorted_vals):
+        return sorted_vals[f] * (1 - c) + sorted_vals[f + 1] * c
+    return sorted_vals[f]
+
+
+def _compute_vllm_stats(
+    output_rows: List[dict],
+    total_elapsed_s: float,
+) -> dict:
+    """Aggregate vLLM per-request metrics from output rows.
+
+    Args:
+        output_rows: List of output dicts from the vLLM engine stage.
+            Each row may contain a ``metrics`` dict with vLLM
+            ``RequestOutput.metrics`` fields (TTFT, TPOT, E2E latency,
+            etc.) and a ``time_taken_llm`` field.
+        total_elapsed_s: Total wall-clock time of the benchmark run.
+
+    Returns:
+        A dict of aggregated vLLM engine profile metrics suitable for
+        constructing a ``BenchmarkResult``.
+    """
+    ttft_values = []
+    tpot_values = []
+    e2e_values = []
+    input_tokens = []
+    output_tokens = []
+    total_llm_time = 0.0
+
+    for row in output_rows:
+        metrics = row.get("metrics")
+        if not isinstance(metrics, dict):
+            continue
+
+        ttft_ms = metrics.get("time_to_first_token_ms") or metrics.get("time_to_first_token", 0)
+        if isinstance(ttft_ms, (int, float)) and ttft_ms > 0:
+            ttft_values.append(float(ttft_ms))
+
+        tpot_ms = metrics.get("time_per_output_token_ms") or metrics.get("time_per_output_token", 0)
+        if isinstance(tpot_ms, (int, float)) and tpot_ms > 0:
+            tpot_values.append(float(tpot_ms))
+
+        e2e_ms = metrics.get("e2e_latency_ms") or metrics.get("e2e_latency", 0)
+        if isinstance(e2e_ms, (int, float)) and e2e_ms > 0:
+            e2e_values.append(float(e2e_ms))
+
+        num_in = row.get("num_input_tokens", 0)
+        if isinstance(num_in, (int, float)) and num_in > 0:
+            input_tokens.append(float(num_in))
+
+        num_out = row.get("num_generated_tokens", 0)
+        if isinstance(num_out, (int, float)) and num_out > 0:
+            output_tokens.append(float(num_out))
+
+        llm_time = row.get("time_taken_llm", 0)
+        if isinstance(llm_time, (int, float)) and llm_time > 0:
+            total_llm_time += float(llm_time)
+
+    stats = {
+        "avg_ttft_ms": statistics.mean(ttft_values) if ttft_values else 0.0,
+        "p50_ttft_ms": _percentile(ttft_values, 50) if ttft_values else 0.0,
+        "p99_ttft_ms": _percentile(ttft_values, 99) if ttft_values else 0.0,
+        "avg_tpot_ms": statistics.mean(tpot_values) if tpot_values else 0.0,
+        "p50_tpot_ms": _percentile(tpot_values, 50) if tpot_values else 0.0,
+        "p99_tpot_ms": _percentile(tpot_values, 99) if tpot_values else 0.0,
+        "avg_e2e_latency_ms": statistics.mean(e2e_values) if e2e_values else 0.0,
+        "p50_e2e_latency_ms": _percentile(e2e_values, 50) if e2e_values else 0.0,
+        "p99_e2e_latency_ms": _percentile(e2e_values, 99) if e2e_values else 0.0,
+        "avg_input_tokens": statistics.mean(input_tokens) if input_tokens else 0.0,
+        "avg_output_tokens": statistics.mean(output_tokens) if output_tokens else 0.0,
+        "token_throughput": (sum(output_tokens) / total_elapsed_s) if total_elapsed_s > 0 and output_tokens else 0.0,
+        "vllm_engine_time_ratio": (total_llm_time / total_elapsed_s) if total_elapsed_s > 0 else 0.0,
+    }
+    return stats
 
 
 def build_single_vllm_engine_processor(
@@ -427,8 +542,12 @@ def run_processor(
     total_samples = dataset.count()
 
     start = perf_counter()
-    processor(dataset).materialize()
+    output_ds = processor(dataset)
+    output_rows = output_ds.take_all()
     elapsed = perf_counter() - start
+
+    # Compute vLLM engine profile metrics from per-request output rows
+    stats = _compute_vllm_stats(output_rows, elapsed)
 
     return BenchmarkResult(
         mode=mode,
@@ -436,6 +555,7 @@ def run_processor(
         concurrency=kwargs.get("concurrency"),
         samples=total_samples,
         elapsed_s=elapsed,
+        **stats,
     )
 
 

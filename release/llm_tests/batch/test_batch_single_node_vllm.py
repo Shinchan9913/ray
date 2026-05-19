@@ -107,11 +107,27 @@ def test_single_node_baseline_benchmark():
     print(f"BENCHMARK_THROUGHPUT: {result.throughput:.4f} req/s")
     print(f"BENCHMARK_LATENCY: {result.elapsed_s:.4f} s")
     print(f"BENCHMARK_SAMPLES: {result.samples}")
+    # vLLM engine profile metrics
+    if result.avg_ttft_ms > 0:
+        print(f"BENCHMARK_VLLM_AVG_TTFT_MS: {result.avg_ttft_ms:.2f}")
+        print(f"BENCHMARK_VLLM_P99_TTFT_MS: {result.p99_ttft_ms:.2f}")
+    if result.avg_tpot_ms > 0:
+        print(f"BENCHMARK_VLLM_AVG_TPOT_MS: {result.avg_tpot_ms:.2f}")
+        print(f"BENCHMARK_VLLM_P99_TPOT_MS: {result.p99_tpot_ms:.2f}")
+    if result.avg_e2e_latency_ms > 0:
+        print(f"BENCHMARK_VLLM_AVG_E2E_LATENCY_MS: {result.avg_e2e_latency_ms:.2f}")
+    if result.token_throughput > 0:
+        print(f"BENCHMARK_VLLM_TOKEN_THROUGHPUT: {result.token_throughput:.2f} tok/s")
+    if result.vllm_engine_time_ratio > 0:
+        print(f"BENCHMARK_VLLM_ENGINE_TIME_RATIO: {result.vllm_engine_time_ratio:.3f}")
     print("=" * 60)
 
     # Optional thresholds to fail on regressions
     min_throughput = _get_float_env("RAY_DATA_LLM_BENCHMARK_MIN_THROUGHPUT", 5)
     max_latency_s = _get_float_env("RAY_DATA_LLM_BENCHMARK_MAX_LATENCY_S", 150)
+    max_ttft_ms = _get_float_env("RAY_DATA_LLM_BENCHMARK_MAX_TTFT_MS")
+    max_tpot_ms = _get_float_env("RAY_DATA_LLM_BENCHMARK_MAX_TPOT_MS")
+    min_token_throughput = _get_float_env("RAY_DATA_LLM_BENCHMARK_MIN_TOKEN_THROUGHPUT")
     if min_throughput is not None:
         assert (
             result.throughput >= min_throughput
@@ -120,6 +136,18 @@ def test_single_node_baseline_benchmark():
         assert (
             result.elapsed_s <= max_latency_s
         ), f"Latency regression: {result.elapsed_s:.4f} > {max_latency_s:.4f} s"
+    if max_ttft_ms is not None and result.avg_ttft_ms > 0:
+        assert (
+            result.avg_ttft_ms <= max_ttft_ms
+        ), f"TTFT regression: {result.avg_ttft_ms:.2f} > {max_ttft_ms:.2f} ms"
+    if max_tpot_ms is not None and result.avg_tpot_ms > 0:
+        assert (
+            result.avg_tpot_ms <= max_tpot_ms
+        ), f"TPOT regression: {result.avg_tpot_ms:.2f} > {max_tpot_ms:.2f} ms"
+    if min_token_throughput is not None and result.token_throughput > 0:
+        assert (
+            result.token_throughput >= min_token_throughput
+        ), f"Token throughput regression: {result.token_throughput:.2f} < {min_token_throughput:.2f} tok/s"
 
     # Optional JSON artifact emission for downstream ingestion
     artifact_path = os.getenv("RAY_LLM_BENCHMARK_ARTIFACT_PATH")
@@ -131,6 +159,21 @@ def test_single_node_baseline_benchmark():
             "samples": int(result.samples),
             "throughput_req_per_s": float(result.throughput),
             "elapsed_s": float(result.elapsed_s),
+            "vllm_engine_metrics": {
+                "avg_ttft_ms": float(result.avg_ttft_ms),
+                "p50_ttft_ms": float(result.p50_ttft_ms),
+                "p99_ttft_ms": float(result.p99_ttft_ms),
+                "avg_tpot_ms": float(result.avg_tpot_ms),
+                "p50_tpot_ms": float(result.p50_tpot_ms),
+                "p99_tpot_ms": float(result.p99_tpot_ms),
+                "avg_e2e_latency_ms": float(result.avg_e2e_latency_ms),
+                "p50_e2e_latency_ms": float(result.p50_e2e_latency_ms),
+                "p99_e2e_latency_ms": float(result.p99_e2e_latency_ms),
+                "avg_input_tokens": float(result.avg_input_tokens),
+                "avg_output_tokens": float(result.avg_output_tokens),
+                "token_throughput": float(result.token_throughput),
+                "vllm_engine_time_ratio": float(result.vllm_engine_time_ratio),
+            },
         }
         try:
             os.makedirs(os.path.dirname(artifact_path), exist_ok=True)
